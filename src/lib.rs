@@ -1,6 +1,6 @@
 // C library wrapper around the rust PDB crate and related useful utilities.
 //
-// (c) Ulf Frisk, 2023
+// (c) Ulf Frisk, 2023-2026
 // Author: Ulf Frisk, pcileech@frizk.net
 //
 // Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
@@ -33,6 +33,7 @@ struct PdbCRust {
     id : usize,
     lock : Mutex<u32>,
     filename : String,
+    is_x86 : bool,
     pdb : PDB<'static, File>,
     symbol_table : SymbolTable<'static>,
     address_map : AddressMap<'static>,
@@ -80,6 +81,7 @@ fn open(filename : &str) -> ResultEx<usize> {
     // initialize pdb functionality:
     let file = File::open(filename)?;
     let mut pdb = pdb::PDB::open(file)?;
+    let is_x86 = matches!(pdb.debug_information().and_then(|dbi| dbi.machine_type()), Ok(pdb::MachineType::X86));
     let symbol_table = pdb.global_symbols()?;
     let address_map = pdb.address_map()?;
     let type_information = pdb.type_information()?;
@@ -89,6 +91,7 @@ fn open(filename : &str) -> ResultEx<usize> {
         id : 0,
         lock : Mutex::new(0),
         filename : filename.to_string(),
+        is_x86,
         pdb : pdb,
         symbol_table : symbol_table,
         address_map : address_map,
@@ -115,7 +118,9 @@ fn symbol_offset(id : usize, symbol_name : &str) -> ResultEx<u32>
 {
     let ctx = get_context(id)?;
     let _lock = ctx.lock.lock();
-    let symbol_name_raw = Some(pdb::RawString::from(symbol_name));
+    let try_underscore = ctx.is_x86 && !symbol_name.is_empty() && !symbol_name.starts_with('_') && !symbol_name.contains(['?', '@', '*']);
+    let symbol_name = symbol_name.as_bytes();
+    let mut fallback = None;
     let mut symbols_iter = ctx.symbol_table.iter();
     loop {
         let symbol = match symbols_iter.next()? {
@@ -126,11 +131,16 @@ fn symbol_offset(id : usize, symbol_name : &str) -> ResultEx<u32>
             Ok(pdb::SymbolData::Public(r)) => r,
             _ => continue,
         };
-        if symbol_name_raw == Some(symbol_data.name) {
+        let name = symbol_data.name.as_bytes();
+        if name == symbol_name {
             return Ok(symbol_data.offset.to_rva(&ctx.address_map).unwrap_or_default().0);
         }
+        // Keep looking for an exact match even if the x86 C name appears first.
+        if try_underscore && fallback.is_none() && name.strip_prefix(b"_") == Some(symbol_name) {
+            fallback = symbol_data.offset.to_rva(&ctx.address_map);
+        }
     }
-    return Err("symbol_offset: not found".into());
+    fallback.map(|rva| rva.0).ok_or_else(|| "symbol_offset: not found".into())
 }
 
 /// Fetch a symbol name and displacement given the symbol offset.
@@ -303,6 +313,16 @@ pub mod tests {
     pub fn load_pdb() {
         let pdb_file = pdb_download_ensure(std::env::temp_dir().to_str().unwrap(), "0C3FB08B9223E2EFB08FA14331050B261", "ntkrnlmp.pdb", true).unwrap();
         let id = open(&pdb_file).unwrap();
+        close(id);
+    }
+
+    #[test]
+    pub fn x86_leading_underscore() {
+        let pdb_file = pdb_download_ensure(std::env::temp_dir().to_str().unwrap(), "80F5FE0C8A297DC13D87D9E065B94DE91", "ntkrpamp.pdb", true).unwrap();
+        let id = open(&pdb_file).unwrap();
+        assert_eq!(symbol_offset(id, "_MmPfnDatabase").unwrap(), 3184580);
+        assert_eq!(symbol_offset(id, "MmPfnDatabase").unwrap(), 3184580);
+        assert!(symbol_offset(id, "MmPfnDatabas").is_err());
         close(id);
     }
 

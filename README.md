@@ -22,3 +22,6 @@ Changelog:
 ===================
 [v1.0](https://github.com/ufrisk/pdbcrust/releases/tag/v1.0)
 * Initial release
+
+[v1.1](https://github.com/ufrisk/pdbcrust/releases/tag/v1.1)
+* Add fallback to leading-underscore for undecorated names.
