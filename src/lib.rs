@@ -112,15 +112,42 @@ fn open(filename : &str) -> ResultEx<usize> {
     return Ok(id);
 }
 
+/// Keep the two x86 fallback priorities separate while scanning for an exact match.
+#[derive(Default)]
+struct X86Fallback {
+    underscore : Option<u32>,
+    stdcall : Option<u32>,
+}
+
+impl X86Fallback {
+    fn consider(&mut self, requested : &[u8], name : &[u8], get_rva : impl FnOnce() -> Option<u32>) {
+        let Some(suffix) = name.strip_prefix(b"_").and_then(|s| s.strip_prefix(requested)) else { return; };
+        let candidate = match suffix {
+            b"" => &mut self.underscore,
+            [b'@', digits @ ..] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => &mut self.stdcall,
+            _ => return,
+        };
+        if let Some(rva) = get_rva() {
+            // Zero is the failure value. A conflict at this priority stays ambiguous.
+            let previous = candidate.get_or_insert(rva);
+            if *previous != rva { *previous = 0; }
+        }
+    }
+
+    fn offset(self) -> Option<u32> {
+        self.underscore.or(self.stdcall).filter(|&rva| rva != 0)
+    }
+}
+
 /// Fetch the symbol offset relative to the module base.
 ///
 fn symbol_offset(id : usize, symbol_name : &str) -> ResultEx<u32>
 {
     let ctx = get_context(id)?;
     let _lock = ctx.lock.lock();
-    let try_underscore = ctx.is_x86 && !symbol_name.is_empty() && !symbol_name.starts_with('_') && !symbol_name.contains(['?', '@', '*']);
+    let try_x86 = ctx.is_x86 && !symbol_name.is_empty() && !symbol_name.starts_with('_') && !symbol_name.contains(['?', '@', '*']);
     let symbol_name = symbol_name.as_bytes();
-    let mut fallback = None;
+    let mut fallback = X86Fallback::default();
     let mut symbols_iter = ctx.symbol_table.iter();
     loop {
         let symbol = match symbols_iter.next()? {
@@ -135,12 +162,11 @@ fn symbol_offset(id : usize, symbol_name : &str) -> ResultEx<u32>
         if name == symbol_name {
             return Ok(symbol_data.offset.to_rva(&ctx.address_map).unwrap_or_default().0);
         }
-        // Keep looking for an exact match even if the x86 C name appears first.
-        if try_underscore && fallback.is_none() && name.strip_prefix(b"_") == Some(symbol_name) {
-            fallback = symbol_data.offset.to_rva(&ctx.address_map);
+        if try_x86 {
+            fallback.consider(symbol_name, name, || symbol_data.offset.to_rva(&ctx.address_map).map(|rva| rva.0));
         }
     }
-    fallback.map(|rva| rva.0).ok_or_else(|| "symbol_offset: not found".into())
+    fallback.offset().ok_or_else(|| "symbol_offset: not found".into())
 }
 
 /// Fetch a symbol name and displacement given the symbol offset.
@@ -323,7 +349,31 @@ pub mod tests {
         assert_eq!(symbol_offset(id, "_MmPfnDatabase").unwrap(), 3184580);
         assert_eq!(symbol_offset(id, "MmPfnDatabase").unwrap(), 3184580);
         assert!(symbol_offset(id, "MmPfnDatabas").is_err());
+        assert_eq!(symbol_offset(id, "MiGetPageProtection").unwrap(), 0x59710);
+        assert_eq!(symbol_offset(id, "_MiGetPageProtection@20").unwrap(), 0x59710);
+        assert!(symbol_offset(id, "MiGetPageProtection@20").is_err());
+        assert!(symbol_offset(id, "MiGetPageProtection*").is_err());
         close(id);
+    }
+
+    #[test]
+    fn x86_stdcall_fallback() {
+        fn lookup(records : &[(&str, u32)]) -> Option<u32> {
+            let mut fallback = X86Fallback::default();
+            for &(name, rva) in records {
+                fallback.consider(b"Test", name.as_bytes(), || Some(rva));
+            }
+            fallback.offset()
+        }
+        assert_eq!(lookup(&[("_Test@0", 1)]), Some(1));
+        assert_eq!(lookup(&[("_Test@124", 2), ("_Test@8", 2)]), Some(2));
+        assert_eq!(lookup(&[("_Test@4", 1), ("_Test@8", 2), ("_Test@4", 1)]), None);
+        assert_eq!(lookup(&[("_Test@4", 1), ("_Test@8", 2), ("_Test", 3)]), Some(3));
+        assert_eq!(lookup(&[("_Test", 3), ("_Test@4", 1)]), Some(3));
+        assert_eq!(lookup(&[("_Test", 1), ("_Test", 2), ("_Test@4", 3)]), None);
+        for name in ["_Test@", "_Test@-4", "_Test@4x", "_Test@4@8", "_TestSuffix@4", "_test@4", "Test@4", "__Test@4"] {
+            assert_eq!(lookup(&[(name, 1)]), None, "{name}");
+        }
     }
 
     #[test]
