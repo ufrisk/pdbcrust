@@ -231,21 +231,22 @@ fn type_size(id : usize, type_name : &str) -> ResultEx<u32> {
     return Err("type_size: not found".into());
 }
 
-/// Fetch the child field offset inside a type/struct.
+/// Fetch the byte offset and optionally the bit position and length of a child.
 ///
-fn type_child_offset(id : usize, type_name : &str, type_child : &str) -> ResultEx<u32> {
+fn type_child_info(id : usize, type_name : &str, type_child : &str, bitfield : bool) -> ResultEx<(u32, u32, u32)> {
     let ctx = get_context(id)?;
     let _lock = ctx.lock.lock();
     let type_name_raw = Some(pdb::RawString::from(type_name));
     let type_child_raw = Some(pdb::RawString::from(type_child));
     let mut type_finder = ctx.type_information.finder();
     let mut types_iter = ctx.type_information.iter();
+    let mut found_complete_list = false;
     loop {
         let typ = match types_iter.next()? {
             None => break,
             Some(s) => s,
         };
-        type_finder.update(&types_iter);    
+        type_finder.update(&types_iter);
         match typ.parse() {
             Ok(pdb::TypeData::Class(pdb::ClassType {name, fields: Some(fields), ..})) => {
                 if type_name_raw != Some(name) {
@@ -259,19 +260,36 @@ fn type_child_offset(id : usize, type_name : &str, type_child : &str) -> ResultE
                     Ok(pdb::TypeData::FieldList(r)) => r,
                     _ => continue,
                 };
-                // `fields` is a Vec<TypeData>
+                found_complete_list |= type_field_list.continuation.is_none();
                 for field in type_field_list.fields {
-                    if let pdb::TypeData::Member(member) = field {
-                        if type_child_raw == Some(member.name) && member.offset <= u32::MAX.into()  {
-                            return Ok(member.offset.try_into().unwrap());
-                        }
+                    let member = match field {
+                        pdb::TypeData::Member(r) if type_child_raw == Some(r.name) => r,
+                        _ => continue,
+                    };
+                    if bitfield {
+                        let offset = member.offset.try_into()?;
+                        return match type_finder.find(member.field_type)?.parse()? {
+                            pdb::TypeData::Bitfield(r) if r.length > 0 => Ok((offset, r.position.into(), r.length.into())),
+                            _ => Err("type_child_info: not a bitfield".into()),
+                        };
+                    }
+                    if let Ok(offset) = member.offset.try_into() {
+                        return Ok((offset, 0, 0));
                     }
                 }
             },
             _ => {},
         }
     }
-    return Err("type_child_offset: not found".into());
+    // Check all same-named definitions before reporting an absent bitfield.
+    if bitfield && found_complete_list {
+        return Ok((0, 0, 0));
+    }
+    return Err("type_child_info: not found".into());
+}
+
+fn type_child_offset(id : usize, type_name : &str, type_child : &str) -> ResultEx<u32> {
+    Ok(type_child_info(id, type_name, type_child, false)?.0)
 }
 
 /// Ensure the PDB file with a specific name/guidage resides in the base_path.
@@ -386,6 +404,17 @@ pub mod tests {
         assert_eq!(type_size(id, "_EPROCESS").unwrap(), 2136);
         assert_eq!(type_child_offset(id, "_FILE_OBJECT", "Vpb").unwrap(), 16);
         assert_eq!(type_child_offset(id, "_EPROCESS", "VadRoot").unwrap(), 1576);
+        assert_eq!(type_child_offset(id, "_MMPTE_SOFTWARE", "PageFileLow").unwrap(), 0);
+        let pte = |name| type_child_info(id, "_MMPTE_SOFTWARE", name, true).unwrap();
+        assert_eq!(pte("Valid"), (0, 0, 1));
+        assert_eq!(pte("PageFileAllocated"), (0, 2, 1));
+        assert_eq!(pte("SwizzleBit"), (0, 4, 1));
+        assert_eq!(pte("PageFileLow"), (0, 12, 4));
+        assert_eq!(pte("PageFileHigh"), (0, 32, 32));
+        assert_eq!(pte("Missing"), (0, 0, 0));
+        assert_eq!(type_child_info(id, "_EPROCESS", "DefaultPagePriority", true).unwrap(), (768, 12, 3));
+        assert!(type_child_info(id, "_FILE_OBJECT", "Vpb", true).is_err());
+        assert!(type_child_info(id, "_MISSING", "Valid", true).is_err());
         close(id);
     }
 }
@@ -514,6 +543,36 @@ pub extern "C" fn pdbcrust_type_child_offset(
     };
     unsafe {
         *c_child_offset = child_offset;
+    }
+    return true;
+}
+
+/// Fetch the byte offset, bit position and length of a bitfield inside a type/struct.
+///
+/// C-EXPORTED FUNCTION.
+///
+#[no_mangle]
+pub extern "C" fn pdbcrust_type_child_bitfield(
+    id : usize,
+    c_type_name: *const c_char,
+    c_type_child: *const c_char,
+    c_child_offset: *mut u32,
+    c_bit_position: *mut u32,
+    c_bit_length: *mut u32
+) -> bool {
+    if c_type_name.is_null() || c_type_child.is_null() ||
+       c_child_offset.is_null() || c_bit_position.is_null() || c_bit_length.is_null() {
+        return false;
+    }
+    let cstr = unsafe { CStr::from_ptr(c_type_name) };
+    let Ok(type_name) = cstr.to_str() else { return false; };
+    let cstr = unsafe { CStr::from_ptr(c_type_child) };
+    let Ok(type_child_name) = cstr.to_str() else { return false; };
+    let Ok((offset, position, length)) = type_child_info(id, type_name, type_child_name, true) else { return false; };
+    unsafe {
+        *c_child_offset = offset;
+        *c_bit_position = position;
+        *c_bit_length = length;
     }
     return true;
 }
